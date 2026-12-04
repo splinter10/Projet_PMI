@@ -1,7 +1,7 @@
 #include <Arduino.h>
 #include <Wire.h>
 
-// Protocole commun aux DEUX ESP32 (flasher les deux programmes).
+// Protocole V2 inchange : compatible avec le dernier programme esclave.
 constexpr uint8_t SLAVE_ADDR = 0x42;
 constexpr uint8_t SIGNATURE = 0xA5, VERSION = 2, CMD_SESSION = 0xC1;
 constexpr uint8_t PACKET_SIZE = 12;
@@ -45,7 +45,7 @@ void pollQR(HardwareSerial &uart, QRState &s, Face face, Handler handler) {
 // CONFIGURATION : valeurs de temporisation A MESURER sur le banc.
 // Aucun capteur de position verin : les temps ne prouvent pas la position.
 // ============================================================
-constexpr bool ENABLE_ACTUATORS=false; // essai logique par defaut (sorties OFF)
+constexpr bool ENABLE_ACTUATORS=true; // commandes physiques autorisees (manuel et auto)
 constexpr uint8_t RELAY_PINS[3]={7,6,5}; // brochage du vrai code maitre
 constexpr uint8_t SENSOR_PINS[4]={12,13,14,21}; // S0, S1, S2, S3
 constexpr uint8_t SENSOR_ACTIVE_LEVEL=LOW; // niveau ELECTRIQUE du KY-032 habituel
@@ -53,7 +53,8 @@ constexpr uint8_t RELAY_ON=LOW, RELAY_OFF=HIGH;
 constexpr uint32_t SENSOR_ON_MS=25, SENSOR_OFF_MS=200;
 constexpr uint32_t SCAN_GUARD_MS=150, SCAN_TIMEOUT_MS=8000;
 constexpr uint32_t LINK_POLL_MS=30, SESSION_ACK_MS=300;
-constexpr uint32_t BUTTON_LONG_MS=2000;
+// Indices des boutons pour V1, V2, V3 : B3, B2, B1 (ordre inverse).
+constexpr uint8_t MANUAL_BUTTON_BITS[3]={2,1,0};
 constexpr uint32_t SETTLE_OUT_MS[3]={500,500,500}; // sortie, a mesurer
 constexpr uint32_t SETTLE_IN_MS[3]={500,500,500};  // rentree, a mesurer
 constexpr uint32_t STATION_WAIT_MS=30000, STATION_OCCUPIED_MS=10000;
@@ -97,8 +98,11 @@ bool displayDirty=true;
 uint32_t lastDraw=0;
 bool linkGood=false, everLinked=false, linkInit=false;
 uint8_t buttons=0;
-bool manualArmed=false, b4Armed=false, b4Held=false, b4Fired=false;
-uint32_t b4Start=0, lastLinkPoll=0;
+// B4 : un seul changement de mode par appui. Les boutons manuels
+// deja maintenus au changement de mode doivent etre relaches puis reappuyes.
+uint8_t manualBlocked=7;
+bool b4Armed=false;
+uint32_t lastLinkPoll=0;
 uint32_t wantedSession=0, echoedSession=0, sessionSentAt=0, lastPacketAt=0;
 bool sessionPending=true, slaveBusy=false, slaveCounterKnown=false;
 uint16_t slaveCounter=0;
@@ -122,10 +126,6 @@ Parcel* nextFor(uint8_t s) {
     for(uint8_t i=0;i<parcelCount;i++) if(!(parcels[i].done & (1u<<s))) return &parcels[i];
     return nullptr;
 }
-bool allClear() {
-    for(auto &s:sensors) if(s.present || s.raw) return false;
-    return true;
-}
 void setRelay(uint8_t i, bool on) {
     if(relayActive[i]==on) return;
     relayActive[i]=on; relayChanged[i]=millis();
@@ -136,7 +136,7 @@ void setRelay(uint8_t i, bool on) {
 void allOff() { for(uint8_t i=0;i<3;i++) setRelay(i,false); }
 void fail(const char* reason) {
     if(fault) return;
-    fault=reason; allOff(); manualArmed=false; b4Armed=false; b4Held=false;
+    fault=reason; allOff(); manualBlocked=7;
     displayDirty=true; Serial.printf("[DEFAUT] %s ; commandes OFF (pas un arret de securite)\n",reason);
 }
 bool readPresence(uint8_t i) { return digitalRead(SENSOR_PINS[i])==SENSOR_ACTIVE_LEVEL; }
@@ -182,7 +182,7 @@ void pollSlave() {
     while(Wire1.available()) Wire1.read();
     if(n!=PACKET_SIZE || p[0]!=SIGNATURE || p[1]!=VERSION || (p[6]&0xF3) ||
        (p[7]!=0 && p[7]!=AVANT && p[7]!=ARRIERE) || (p[10]&0xF0) || p[11]>1) {
-        linkGood=false; buttons=0; allOff(); manualArmed=false; b4Armed=false; b4Held=false;
+        linkGood=false; buttons=0; allOff(); manualBlocked=7; b4Armed=false;
         if(everLinked || mode==AUTO) fail("Liaison I2C");
         return;
     }
@@ -287,35 +287,37 @@ void resetTracking() {
     for(auto &s:stations) s=Station{};
     clearQR(uartQR1,state1); clearQR(uartQR2,state2);
 }
-void switchModeOrReset() {
-    if(!linkGood || !allClear() || (buttons&7)) { Serial.println("[B4] Refuse : zones/boutons/liaison"); return; }
-    if(fault) {
-        // Operateur : verifier visuellement que TOUT le convoyeur est vide avant reset.
-        resetTracking(); allOff(); fault=nullptr; mode=MANUAL; manualArmed=false;
-        if(!sendSession(0)) fail("Sync I2C");
-        displayDirty=true; return;
-    }
-    if(parcelCount || scanId || sessionPending) { Serial.println("[B4] Attendre fin des colis / sync"); return; }
-    for(bool on:relayActive) if(on) { Serial.println("[B4] Relais actif"); return; }
-    for(uint8_t i=0;i<3;i++) if(millis()-relayChanged[i]<SETTLE_IN_MS[i]) { Serial.println("[B4] Attendre rentree"); return; }
-    resetTracking(); allOff(); manualArmed=false; lastFace=AUCUNE;
+void switchMode() {
+    // Aucun verrou de changement de mode : l'operateur vide le convoyeur
+    // et verifie les mecanismes avant de repasser en automatique.
+    // OFF = bobines non alimentees, pas un arret de securite pneumatique.
+    allOff();
+    resetTracking();
+    fault=nullptr;
+    lastFace=AUCUNE;
+    manualBlocked=buttons & 7u;
+    for(auto &sensor:sensors) sensor.rise=sensor.fall=false;
     mode=mode==MANUAL?AUTO:MANUAL;
+    // Le compteur des colis termines et leurs numeros restent conserves.
+    Serial.println(mode==AUTO?"[MODE] AUTO":"[MODE] MANUEL");
+    displayDirty=true;
+    // Resynchroniser les lecteurs distants sans condition prealable sur B4.
     if(!sendSession(0)) fail("Sync I2C");
-    Serial.println(mode==AUTO?"[MODE] AUTO":"[MODE] MANUEL"); displayDirty=true;
 }
 void handleButtons() {
-    if(!linkGood) return;
-    bool b4=(buttons&8)!=0;
-    if(!b4) { b4Armed=true; b4Held=false; b4Fired=false; }
+    if(!linkGood) return; // aucune information fiable sur les boutons sans I2C
+    bool b4=(buttons&8u)!=0;
+    if(!b4) b4Armed=true;
     else if(b4Armed) {
-        if(!b4Held) { b4Held=true; b4Start=millis(); }
-        if(!b4Fired && millis()-b4Start>=BUTTON_LONG_MS) { b4Fired=true; switchModeOrReset(); }
+        b4Armed=false;
+        switchMode();
+        return; // conserver les trois relais OFF durant la transition
     }
-    if(fault || mode!=MANUAL || sessionPending) return;
-    // Mode manuel d'origine : maintien du bouton = relais ON.
-    // Pas de reprise d'un bouton deja appuye lors d'un changement de mode.
-    if(!manualArmed) { if(buttons==0) manualArmed=true; else return; }
-    for(uint8_t i=0;i<3;i++) setRelay(i,(buttons&(1u<<i))!=0);
+    if(fault || mode!=MANUAL) return;
+    // Un bouton maintenu lors de la transition ne commande rien avant relachement.
+    manualBlocked &= buttons & 7u;
+    uint8_t activeButtons=buttons & uint8_t(~manualBlocked) & 7u;
+    for(uint8_t i=0;i<3;i++) setRelay(i,(activeButtons&(1u<<MANUAL_BUTTON_BITS[i]))!=0);
 }
 
 // ============================================================
@@ -361,7 +363,7 @@ void drawDisplay() {
     if(fault || !linkGood || (sessionPending && mode==MANUAL)) {
         oled.setFont(u8g2_font_6x10_tf); centerText(17,fault?"DEFAUT":"ATTENTE I2C");
         oled.drawHLine(0,24,128); oled.setFont(u8g2_font_5x7_tr);
-        if(fault) { centerText(47,fault); centerText(75,"Vider le convoyeur"); centerText(90,"B4 : appui long"); }
+        if(fault) { centerText(47,fault); centerText(75,"Vider le convoyeur"); centerText(90,"B4 : changer mode"); }
     } else if(mode==MANUAL) drawManual(); else drawAuto();
     oled.sendBuffer(); displayDirty=false; lastDraw=millis();
 }
@@ -389,6 +391,7 @@ void loop() {
     if(mode==AUTO && !fault) scanEdges();
     pollQR(uartQR1,state1,GAUCHE,qrLocal); pollQR(uartQR2,state2,DROITE,qrLocal);
     pollSlave();
+    handleButtons();
     if(!fault && everLinked && sessionPending && millis()-sessionSentAt>SESSION_ACK_MS) fail("Sync QR trop longue");
     if(mode==AUTO && !fault) {
         finishScanIfReady();
@@ -396,7 +399,6 @@ void loop() {
         if(!fault) retireCompleted();
         if(!fault) prepareStations();
     }
-    handleButtons();
     if(displayDirty && millis()-lastDraw>=80) drawDisplay();
     delay(1);
 }
