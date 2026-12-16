@@ -1,5 +1,6 @@
 #include <Arduino.h>
 #include <Wire.h>
+#include <VL53L1X.h>
 
 // Protocole V2 inchange : compatible avec le dernier programme esclave.
 constexpr uint8_t SLAVE_ADDR = 0x42;
@@ -90,7 +91,7 @@ Station stations[3];
 bool relayActive[3]={false,false,false}; // commande demandee, PAS retour physique
 uint32_t relayChanged[3]={};
 
-enum Mode : uint8_t { MANUAL, AUTO, DIAGNOSTIC };
+enum Mode : uint8_t { MANUAL, AUTO, DIAGNOSTIC, DIAGNOSTIC_TOF };
 Mode mode=MANUAL;
 const char *fault=nullptr;
 Face lastFace=AUCUNE;
@@ -106,6 +107,56 @@ uint32_t lastLinkPoll=0;
 uint32_t wantedSession=0, echoedSession=0, sessionSentAt=0, lastPacketAt=0;
 bool sessionPending=true, slaveBusy=false, slaveCounterKnown=false;
 uint16_t slaveCounter=0;
+
+// Diagnostic ToF independant des capteurs IR et des actionneurs.
+constexpr uint8_t TOF_XSHUT[4]={1,2,39,40};
+VL53L1X tof[4];
+bool tofOK[4]={}, tofValid[4]={};
+uint16_t tofDistance[4]={};
+uint8_t tofIndex=0;
+
+void initToF() {
+    for(auto pin:TOF_XSHUT) {
+        digitalWrite(pin,LOW); pinMode(pin,OUTPUT);
+    }
+    delay(10);
+    for(uint8_t i=0;i<4;i++) {
+        pinMode(TOF_XSHUT[i],INPUT); // pull-up du module, pas de HIGH impose
+        delay(10);
+        tof[i].setBus(&Wire);
+        tof[i].setTimeout(60);
+        tofOK[i]=tof[i].init();
+        if(tofOK[i]) {
+            tof[i].setAddress(0x30+i);
+            tofOK[i]=tof[i].setDistanceMode(VL53L1X::Short)
+                && tof[i].setMeasurementTimingBudget(33000);
+        }
+        if(!tofOK[i]) {
+            digitalWrite(TOF_XSHUT[i],LOW);
+            pinMode(TOF_XSHUT[i],OUTPUT);
+        }
+        Serial.printf("[TOF S%u] %s\n",i,tofOK[i]?"OK":"ERREUR INIT");
+    }
+}
+
+// Une mesure a la fois, uniquement sur la page de test.
+// Lecture bloquante bornee par le timeout de la bibliotheque.
+void pollToF() {
+    if(mode!=DIAGNOSTIC_TOF) return;
+    uint8_t i=tofIndex;
+    tofIndex=(tofIndex+1)%4;
+    if(!tofOK[i]) return;
+    tofDistance[i]=tof[i].readSingle();
+    bool timeout=tof[i].timeoutOccurred();
+    tofValid[i]=!timeout && tof[i].ranging_data.range_status==VL53L1X::RangeValid;
+    if(timeout) {
+        // Arreter ce capteur pour eviter une emission residuelle.
+        digitalWrite(TOF_XSHUT[i],LOW);
+        pinMode(TOF_XSHUT[i],OUTPUT);
+        tofOK[i]=false; // redemarrage requis
+    }
+    displayDirty=true;
+}
 
 const char* shortFace(uint8_t m) {
     switch(m) { case 1:return "GCH"; case 2:return "DRT"; case 4:return "AVT";
@@ -298,14 +349,17 @@ void switchMode() {
     lastFace=AUCUNE;
     manualBlocked=buttons & 7u;
     for(auto &sensor:sensors) sensor.rise=sensor.fall=false;
-    // B4 : MANUEL -> AUTO -> DIAGNOSTIC IR -> MANUEL.
+    // B4 : MANUEL -> AUTO -> DIAGNOSTIC IR -> DIAGNOSTIC TOF -> MANUEL.
     switch(mode) {
         case MANUAL: mode=AUTO; break;
         case AUTO: mode=DIAGNOSTIC; break;
+        case DIAGNOSTIC: mode=DIAGNOSTIC_TOF;
+            for(auto &v:tofValid) v=false;
+            tofIndex=0; break;
         default: mode=MANUAL; break;
     }
     // Le compteur des colis termines et leurs numeros restent conserves.
-    Serial.println(mode==AUTO?"[MODE] AUTO":mode==DIAGNOSTIC?"[MODE] DIAGNOSTIC IR":"[MODE] MANUEL");
+    Serial.println(mode==AUTO?"[MODE] AUTO":mode==DIAGNOSTIC?"[MODE] DIAGNOSTIC IR":mode==DIAGNOSTIC_TOF?"[MODE] DIAGNOSTIC TOF":"[MODE] MANUEL");
     displayDirty=true;
     // Resynchroniser les lecteurs distants sans condition prealable sur B4.
     if(!sendSession(0)) fail("Sync I2C");
@@ -319,7 +373,7 @@ void handleButtons() {
         switchMode();
         return; // conserver les trois relais OFF durant la transition
     }
-    if(mode==DIAGNOSTIC) { allOff(); return; }
+    if(mode==DIAGNOSTIC || mode==DIAGNOSTIC_TOF) { allOff(); return; }
     if(fault || mode!=MANUAL) return;
     // Un bouton maintenu lors de la transition ne commande rien avant relachement.
     manualBlocked &= buttons & 7u;
@@ -387,11 +441,31 @@ void drawDiagnostic() {
     }
     if(!linkGood || fault) centerText(114,"DEFAUT / RELAIS OFF");
     else centerText(114,"RELAIS OFF");
+    centerText(125,linkGood?"B4 : ToF":"I2C indisponible");
+}
+void drawDiagnosticToF() {
+    oled.setFont(u8g2_font_9x15B_tr); centerText(15,"CAPTEURS ToF");
+    oled.drawHLine(0,20,128);
+    oled.setFont(u8g2_font_6x10_tf);
+    oled.drawStr(2,33,"CAPTEUR"); oled.drawStr(72,33,"DIST.");
+    const char* labels[4]={"S0 PORT","S1 V1","S2 V2","S3 V3"};
+    for(uint8_t i=0;i<4;i++) {
+        int y=49+16*i;
+        char value[20];
+        if(!tofOK[i]) snprintf(value,sizeof(value),"ERR");
+        else if(!tofValid[i]) snprintf(value,sizeof(value),"---");
+        else snprintf(value,sizeof(value),"%u mm",unsigned(tofDistance[i]));
+        oled.drawStr(2,y,labels[i]); oled.drawStr(72,y,value);
+        oled.drawHLine(0,y+4,128);
+    }
+    centerText(114,(!linkGood || fault)?"DEFAUT / OFF":"RELAIS OFF");
     centerText(125,linkGood?"B4 : MANUEL":"I2C indisponible");
 }
+
 void drawDisplay() {
     oled.clearBuffer(); oled.setDrawColor(1);
-    if(mode==DIAGNOSTIC) drawDiagnostic();
+    if(mode==DIAGNOSTIC_TOF) drawDiagnosticToF();
+    else if(mode==DIAGNOSTIC) drawDiagnostic();
     else if(fault || !linkGood || (sessionPending && mode==MANUAL)) {
         oled.setFont(u8g2_font_6x10_tf); centerText(17,fault?"DEFAUT":"ATTENTE I2C");
         oled.drawHLine(0,24,128); oled.setFont(u8g2_font_5x7_tr);
@@ -412,6 +486,8 @@ void setup() {
     }
     uartQR1.begin(9600,SERIAL_8N1,15,16); uartQR2.begin(9600,SERIAL_8N1,17,18);
     oled.begin(); oled.setBusClock(400000);
+    Wire.setClock(400000);
+    initToF();
     linkInit=Wire1.begin(LINK_SDA,LINK_SCL,100000); Wire1.setTimeOut(30);
     Serial.println(ENABLE_ACTUATORS?"[BOOT] COMMANDES PHYSIQUES AUTORISEES":"[BOOT] SIMULATION - relais physiques OFF");
     if(!linkInit) fail("Init I2C");
@@ -431,6 +507,7 @@ void loop() {
         if(!fault) retireCompleted();
         if(!fault) prepareStations();
     }
+    pollToF();
     if(displayDirty && millis()-lastDraw>=80) drawDisplay();
     delay(1);
 }
